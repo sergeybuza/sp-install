@@ -1,9 +1,11 @@
 """Контракты метрик, доставки и независимой остановки ступеней; без сети/Docker."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
+import json
 from pathlib import Path
 import subprocess
+import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
@@ -131,6 +133,22 @@ class DeliveryTests(unittest.TestCase):
 
 
 class GuardTests(unittest.TestCase):
+    def test_custom_67_threshold_is_inclusive_for_cpu_and_ram_and_latched(self):
+        for field, reason in (("cpu_percent", "cpu_threshold"),
+                              ("memory_percent", "memory_threshold")):
+            subject = runner()
+            subject.args.threshold_percent = 67
+            subject.stop_stage = Mock()
+            with self.subTest(field=field), patch.object(staircase.time, "monotonic", return_value=100.0):
+                subject.accept_metric({"cpu_percent": 66.99, "memory_percent": 66.99, "interval_s": 10.0})
+                self.assertIsNone(subject.threshold_reason)
+                subject.accept_metric(dict(subject.latest, **{field: 67}))
+                subject.accept_metric({"cpu_percent": 66.99, "memory_percent": 66.99, "interval_s": 10.0})
+                subject.watchdog()
+            self.assertEqual(subject.threshold_reason, reason)
+            self.assertEqual(subject.threshold_record[field], 67)
+            subject.stop_stage.assert_called_once_with(reason)
+
     def test_backlogged_threshold_then_low_sample_cannot_hide_first_threshold(self):
         subject = runner()
         subject.stop_stage = Mock()
@@ -337,6 +355,127 @@ class FinalStatusTests(unittest.TestCase):
         self.assertEqual(subject.failures, [])
         subject.prepare.assert_not_called()
         subject.control.stop.assert_called_once()
+
+    def test_explicit_plan_runs_exactly_four_levels_and_finishes_cleanly(self):
+        subject = self.ready_runner()
+        subject.args.threshold_percent = 67
+        subject.args.levels = [(30, 150), (30, 200), (40, 200), (40, 250)]
+        subject.latest = {"cpu_percent": 66.99, "memory_percent": 66.99}
+        subject.prepare.side_effect = lambda devices, signals: SimpleNamespace(devices=devices, signals=signals)
+
+        def finish(scenario):
+            subject.final_reason = "duration_limit"
+            return True
+
+        subject.run_stage = Mock(side_effect=finish)
+        with patch.object(staircase.threading, "Thread"), \
+                patch.object(staircase, "levels", side_effect=AssertionError("unexpected historical plan")), \
+                patch.object(staircase.time, "monotonic", return_value=100.0), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(subject.run(), 0)
+        self.assertEqual([call.args for call in subject.prepare.call_args_list], subject.args.levels)
+        self.assertEqual(subject.run_stage.call_count, 4)
+        self.assertEqual(subject.final_reason, "plan_complete")
+        self.assertEqual(subject.failures, [])
+        subject.setup_services.assert_called_once()
+        subject.control.stop.assert_called_once()
+
+    def test_explicit_plan_does_not_continue_after_threshold_on_second_stage(self):
+        subject = self.ready_runner()
+        subject.args.threshold_percent = 67
+        subject.args.levels = [(30, 150), (30, 200), (40, 200), (40, 250)]
+        counter = [0]
+
+        def finish(scenario):
+            counter[0] += 1
+            if counter[0] == 2:
+                subject.accept_metric({"cpu_percent": 67, "memory_percent": 20, "interval_s": 10})
+                subject.final_reason = subject.threshold_reason
+                return False
+            subject.final_reason = "duration_limit"
+            return True
+
+        subject.run_stage = Mock(side_effect=finish)
+        with patch.object(staircase.threading, "Thread"), \
+                patch.object(staircase.time, "monotonic", return_value=100.0), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(subject.run(), 0)
+        self.assertEqual([call.args for call in subject.prepare.call_args_list], subject.args.levels[:2])
+        self.assertEqual(subject.final_reason, "cpu_threshold")
+        subject.control.stop.assert_called_once()
+
+    def test_threshold_latched_during_last_stage_stop_takes_priority_over_plan_complete(self):
+        subject = self.ready_runner()
+        subject.args.threshold_percent = 67
+        subject.args.levels = [(30, 150), (30, 200), (40, 200), (40, 250)]
+        completed = [0]
+
+        def finish(scenario):
+            completed[0] += 1
+            subject.final_reason = "duration_limit"
+            if completed[0] == 4:
+                subject.accept_metric({"cpu_percent": 67.1, "memory_percent": 20, "interval_s": 10})
+            return True
+
+        subject.run_stage = Mock(side_effect=finish)
+        with patch.object(staircase.threading, "Thread"), \
+                patch.object(staircase.time, "monotonic", return_value=100.0), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(subject.run(), 0)
+        self.assertEqual(subject.prepare.call_count, 4)
+        self.assertEqual(subject.final_reason, "cpu_threshold")
+        self.assertEqual(subject.threshold_record["cpu_percent"], 67.1)
+        subject.control.stop.assert_called_once()
+
+
+class ParameterTests(unittest.TestCase):
+    def test_cli_defaults_preserve_65_and_historical_plan(self):
+        with patch.object(staircase, "Staircase") as constructor:
+            constructor.return_value.run.return_value = 0
+            self.assertEqual(staircase.main([]), 0)
+        arguments = constructor.call_args.args[0]
+        self.assertEqual(arguments.threshold_percent, 65)
+        self.assertIsNone(arguments.levels)
+
+    def test_cli_accepts_explicit_threshold_and_ordered_plan(self):
+        with patch.object(staircase, "Staircase") as constructor:
+            constructor.return_value.run.return_value = 0
+            self.assertEqual(staircase.main([
+                "--threshold-percent", "67", "--levels", "30x150", "30x200", "40x200", "40x250"]), 0)
+        arguments = constructor.call_args.args[0]
+        self.assertEqual(arguments.threshold_percent, 67)
+        self.assertEqual(arguments.levels, [(30, 150), (30, 200), (40, 200), (40, 250)])
+
+    def test_invalid_cli_thresholds_and_levels_are_rejected_before_runner_creation(self):
+        cases = (["--threshold-percent", "0"], ["--threshold-percent", "100.01"],
+                 ["--threshold-percent", "-1"], ["--threshold-percent", "nan"],
+                 ["--threshold-percent", "inf"], ["--threshold-percent", "text"],
+                 ["--levels"], ["--levels", "30x0"], ["--levels", "0x150"],
+                 ["--levels", "30X150"], ["--levels", "30x150x1"], ["--levels", "30.5x150"])
+        for arguments in cases:
+            with self.subTest(arguments=arguments), patch.object(staircase, "Staircase") as constructor, \
+                    redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+                staircase.main(arguments)
+            self.assertEqual(caught.exception.code, 2)
+            constructor.assert_not_called()
+
+    def test_state_and_report_record_actual_threshold_and_explicit_plan(self):
+        subject = runner()
+        subject.args.threshold_percent = 67
+        subject.args.levels = [(30, 150), (30, 200), (40, 200), (40, 250)]
+        subject.started = "2026-11-15T00:00:00Z"
+        with tempfile.TemporaryDirectory(dir=ROOT / "reports") as directory:
+            subject.directory = Path(directory)
+            staircase.Staircase.write_state(subject)
+            staircase.Staircase.report(subject)
+            state = json.loads((subject.directory / "state.json").read_text())
+            report = (subject.directory / "report.md").read_text()
+        self.assertEqual(state["threshold_percent"], 67)
+        self.assertEqual(state["explicit_plan"], [[30, 150], [30, 200], [40, 200], [40, 250]])
+        self.assertIn("CPU ≥67%", report)
+        self.assertIn("ОЗУ ≥67%", report)
+        self.assertIn("30×150, 30×200, 40×200, 40×250", report)
+        self.assertNotIn("≥65%", report)
 
 
 if __name__ == "__main__":

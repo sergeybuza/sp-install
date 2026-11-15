@@ -74,12 +74,30 @@ def validate_metric(record):
     return {key: value for key, value in record.items() if key in allowed}
 
 
-def metric_threshold_reason(record):
-    if record["cpu_percent"] >= 65:
+def metric_threshold_reason(record, threshold_percent=65):
+    if record["cpu_percent"] >= threshold_percent:
         return "cpu_threshold"
-    if record["memory_percent"] >= 65:
+    if record["memory_percent"] >= threshold_percent:
         return "memory_threshold"
     return None
+
+
+def threshold_argument(value):
+    try:
+        result = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("Порог должен быть числом в диапазоне (0, 100]") from None
+    if not math.isfinite(result) or not 0 < result <= 100:
+        raise argparse.ArgumentTypeError("Порог должен быть конечным числом в диапазоне (0, 100]")
+    return result
+
+
+def level_argument(value):
+    parts = value.split("x")
+    if (len(parts) != 2 or any(not part.isascii() or not part.isdecimal() for part in parts)
+            or any(int(part) <= 0 for part in parts)):
+        raise argparse.ArgumentTypeError("Нужна ступень вида 30x150 с положительными целыми числами")
+    return tuple(map(int, parts))
 
 
 def delivery_summary(snapshot, expected, started_ms, now_ms, previous):
@@ -113,6 +131,10 @@ def delivery_summary(snapshot, expected, started_ms, now_ms, previous):
 
 
 class Staircase:
+    @property
+    def threshold_percent(self):
+        return getattr(self.args, "threshold_percent", 65)
+
     def __init__(self, args):
         self.args = args
         self.control_module = module("staircase_control", "scripts/local/highload.py")
@@ -147,7 +169,9 @@ class Staircase:
     def write_state(self):
         data = {"started_utc": self.started, "updated_utc": utc(), "reason": self.final_reason,
                 "stage": self.stage, "stages": self.stages, "failures": self.failures,
-                "threshold_reason": self.threshold_reason, "threshold_record": self.threshold_record}
+                "threshold_reason": self.threshold_reason, "threshold_record": self.threshold_record,
+                "threshold_percent": self.threshold_percent,
+                "explicit_plan": getattr(self.args, "levels", None)}
         temporary = self.directory / "state.tmp"
         temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         temporary.replace(self.directory / "state.json")
@@ -165,7 +189,7 @@ class Staircase:
             self.latest, self.last_metric = record, time.monotonic()
             record = dict(record, received_utc=utc(),
                           level=self.stage["level"] if self.stage else "baseline")
-            reason = metric_threshold_reason(record)
+            reason = metric_threshold_reason(record, self.threshold_percent)
             if reason and self.threshold_reason is None:
                 # SSH может выдать накопленные строки быстрее сторожа. Первое
                 # превышение сохраняется даже после следующего низкого замера
@@ -199,7 +223,7 @@ class Staircase:
             if self.monitor_error or time.monotonic() >= deadline:
                 raise RuntimeError("SSH baseline недоступен")
             time.sleep(0.1)
-        return not (self.threshold_reason or metric_threshold_reason(self.latest))
+        return not (self.threshold_reason or metric_threshold_reason(self.latest, self.threshold_percent))
 
     def interrupt_child(self):
         child = self.child
@@ -249,7 +273,7 @@ class Staircase:
                 if not stage or stage.get("stop_reason"):
                     continue
                 now = time.monotonic()
-                reason = self.threshold_reason or metric_threshold_reason(self.latest)
+                reason = self.threshold_reason or metric_threshold_reason(self.latest, self.threshold_percent)
                 if not reason:
                     if self.monitor_error or now - self.last_metric > 25:
                         reason = "monitoring_lost"
@@ -288,14 +312,14 @@ class Staircase:
                     raise RuntimeError("Конфликт имени тестового устройства")
 
     def run_stage(self, scenario):
-        if self.threshold_reason or metric_threshold_reason(self.latest):
+        if self.threshold_reason or metric_threshold_reason(self.latest, self.threshold_percent):
             self.final_reason = "baseline_threshold"
             return False
         expected = expected_topics(scenario)
         self.validate_devices(expected)
         if self.monitor_error or time.monotonic() - self.last_metric > 25:
             raise RuntimeError("Мониторинг потерян перед запуском ступени")
-        if self.threshold_reason or metric_threshold_reason(self.latest):
+        if self.threshold_reason or metric_threshold_reason(self.latest, self.threshold_percent):
             self.final_reason = "baseline_threshold"
             return False
         now = time.monotonic()
@@ -370,10 +394,15 @@ class Staircase:
         path = self.directory / "metrics.jsonl"
         if path.exists():
             metrics = [json.loads(line) for line in path.read_text().splitlines()]
+        explicit_plan = getattr(self.args, "levels", None)
+        plan_text = (", ".join(f"{devices}×{signals}" for devices, signals in explicit_plan)
+                     if explicit_plan is not None else "исторический план с дальнейшим повышением до порога")
         lines = ["# Ступенчатый нагрузочный тест Смарт Платформы", "",
                  f"Начало UTC: {self.started}. Стенд: 192.168.10.107, SSH: {self.args.ssh}.", "",
+                 f"План ступеней: {plan_text}.", "",
                  "Генератор работает на Mac. Период сигналов — 1000 мс. CPU и ОЗУ всей Ubuntu "
-                 "измеряются через SSH каждые 10 секунд. Порог остановки — первое CPU ≥65% или ОЗУ ≥65%. "
+                 f"измеряются через SSH каждые 10 секунд. Порог остановки — первое CPU ≥{self.threshold_percent:g}% "
+                 f"или ОЗУ ≥{self.threshold_percent:g}%. "
                  "RAM вычисляется через MemAvailable; iowait в CPU busy не входит и записывается отдельно.", "",
                  "Каждая ступень ограничена 600 секундами от запуска управляющей команды, включая запуск контейнера и локальную проверку. "
                  "Stop запрашивается за 10 секунд до лимита, чтобы включить задержку Docker в эти 600 секунд. "
@@ -399,7 +428,7 @@ class Staircase:
                   "Полные временные ряды ресурсов — metrics.jsonl; санитизированные счётчики доставки — delivery.jsonl; "
                   "моменты запуска и остановки — state.json. Значения телеметрии, пароли и токены в отчёт не включаются.", "",
                   "Проверка не определяет промышленную производительность и не измеряет скорость записи БД. "
-                  "При остановке до достижения 65% предел CPU/ОЗУ не установлен."]
+                  f"При остановке до достижения {self.threshold_percent:g}% предел CPU/ОЗУ не установлен."]
         if self.failures:
             lines += ["", "Проблемы: " + "; ".join(self.failures)]
         (self.directory / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -413,8 +442,10 @@ class Staircase:
             else:
                 threading.Thread(target=self.watchdog, daemon=True).start()
                 initial = True
-                for devices, signals in levels():
-                    if self.threshold_reason or metric_threshold_reason(self.latest):
+                explicit_plan = getattr(self.args, "levels", None)
+                plan = explicit_plan if explicit_plan is not None else levels()
+                for devices, signals in plan:
+                    if self.threshold_reason or metric_threshold_reason(self.latest, self.threshold_percent):
                         self.final_reason = "baseline_threshold"
                         break
                     if self.monitor_error or time.monotonic() - self.last_metric > 25:
@@ -426,6 +457,9 @@ class Staircase:
                         initial = False
                     if not self.run_stage(scenario):
                         break
+                else:
+                    if explicit_plan is not None:
+                        self.final_reason = self.threshold_reason or "plan_complete"
         except KeyboardInterrupt:
             self.final_reason = "interrupted"
             self.stop_stage("interrupted")
@@ -470,17 +504,21 @@ class Staircase:
                     self.monitor.kill()
             self.write_state()
             self.report()
-        normal_reasons = {"cpu_threshold", "memory_threshold", "baseline_threshold"}
+        normal_reasons = {"cpu_threshold", "memory_threshold", "baseline_threshold", "plan_complete"}
         return 0 if not self.failures and self.final_reason in normal_reasons else 1
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ssh", default="irobo")
     parser.add_argument("--url", default="http://192.168.10.107:8080")
     parser.add_argument("--use-supply-defaults", action="store_true")
     parser.add_argument("--duration", type=int, default=600)
-    args = parser.parse_args()
+    parser.add_argument("--threshold-percent", type=threshold_argument, default=65.0,
+                        help="Порог CPU или RAM в процентах (по умолчанию 65)")
+    parser.add_argument("--levels", type=level_argument, nargs="+",
+                        help="Конечный план, например 30x150 30x200 40x200 40x250")
+    args = parser.parse_args(argv)
     if not 1 <= args.duration <= 600:
         parser.error("Длительность должна быть от 1 до 600 секунд")
     if not args.ssh.replace("-", "").replace("_", "").isalnum() or args.ssh.startswith("-"):
